@@ -1,0 +1,237 @@
+// Removed @actions imports for Probot migration
+import {
+  Commenter,
+  COMMENT_REPLY_TAG,
+  COMMENT_TAG,
+  SUMMARIZE_TAG,
+  setCommenterContext
+} from './commenter'
+import {Inputs} from './inputs'
+import {type Options, AIOptions} from './options'
+import {octokit, setOctokit} from './octokit'
+import {Bot} from './bot'
+import {type Prompts} from './prompts'
+
+import {getTokenCount} from './tokenizer'
+
+import {als} from './context'
+
+let info = console.log
+let warning = console.warn
+
+export const context: any = new Proxy({} as any, {
+  get(target, prop) {
+    return (als.getStore()?.probotContext as any)[prop]
+  }
+})
+
+export const repo: any = new Proxy({} as any, {
+  get(target, prop) {
+    return (als.getStore()?.repo as any)[prop]
+  }
+})
+
+const ASK_BOT = '@prix'
+
+export const handleReviewComment = async (
+  heavyBot: Bot,
+  options: Options,
+  prompts: Prompts
+) => {
+  const commenter: Commenter = new Commenter()
+  const inputs: Inputs = new Inputs()
+
+  if (context.name !== 'pull_request_review_comment') {
+    warning(
+      `Skipped: ${context.name} is not a pull_request_review_comment event`
+    )
+    return
+  }
+
+  if (!context.payload) {
+    warning(`Skipped: ${context.name} event is missing payload`)
+    return
+  }
+
+  const comment = context.payload.comment
+  if (comment == null) {
+    warning(`Skipped: ${context.name} event is missing comment`)
+    return
+  }
+  if (
+    context.payload.pull_request == null ||
+    context.payload.repository == null
+  ) {
+    warning(`Skipped: ${context.name} event is missing pull_request`)
+    return
+  }
+  inputs.title = context.payload.pull_request.title
+  if (context.payload.pull_request.body) {
+    inputs.description = commenter.getDescription(
+      context.payload.pull_request.body
+    )
+  }
+
+  // check if the comment was created and not edited or deleted
+  if (context.payload.action !== 'created') {
+    warning(`Skipped: ${context.name} event is not created`)
+    return
+  }
+
+  // Check if the comment is not from the bot itself
+  if (
+    !comment.body.includes(COMMENT_TAG) &&
+    !comment.body.includes(COMMENT_REPLY_TAG)
+  ) {
+    const pullNumber = context.payload.pull_request.number
+
+    inputs.comment = `${comment.user.login}: ${comment.body}`
+    inputs.diff = comment.diff_hunk
+    inputs.filename = comment.path
+
+    const {chain: commentChain, topLevelComment} =
+      await commenter.getCommentChain(pullNumber, comment)
+
+    if (!topLevelComment) {
+      warning('Failed to find the top-level comment to reply to')
+      return
+    }
+
+    inputs.commentChain = commentChain
+
+    // check whether this chain contains replies from the bot
+    if (
+      commentChain.includes(COMMENT_TAG) ||
+      commentChain.includes(COMMENT_REPLY_TAG) ||
+      comment.body.includes(ASK_BOT)
+    ) {
+      let fileDiff = ''
+      try {
+        // get diff for this file by comparing the base and head commits
+        const diffAll = await octokit.repos.compareCommits({
+          owner: repo.owner,
+          repo: repo.repo,
+          base: context.payload.pull_request.base.sha,
+          head: context.payload.pull_request.head.sha
+        })
+        if (diffAll.data) {
+          const files = diffAll.data.files
+          if (files != null) {
+            const file = files.find(f => f.filename === comment.path)
+            if (file != null && file.patch) {
+              fileDiff = file.patch
+            }
+          }
+        }
+      } catch (error) {
+        warning(`Failed to get file diff: ${error}, skipping.`)
+      }
+
+      // use file diff if no diff was found in the comment
+      if (inputs.diff.length === 0) {
+        if (fileDiff.length > 0) {
+          inputs.diff = fileDiff
+          fileDiff = ''
+        } else {
+          await commenter.reviewCommentReply(
+            pullNumber,
+            topLevelComment,
+            'Cannot reply to this comment as diff could not be found.'
+          )
+          return
+        }
+      }
+
+      // get tokens so far
+      let tokens = getTokenCount(prompts.renderComment(inputs))
+
+      if (tokens > options.heavyTokenLimits.requestTokens) {
+        await commenter.reviewCommentReply(
+          pullNumber,
+          topLevelComment,
+          'Cannot reply to this comment as diff being commented is too large and exceeds the token limit.'
+        )
+        return
+      }
+      // pack file diff into the inputs if they are not too long
+      if (fileDiff.length > 0) {
+        // count occurrences of $file_diff in prompt
+        const fileDiffCount = prompts.comment.split('$file_diff').length - 1
+        const fileDiffTokens = getTokenCount(fileDiff)
+        if (
+          fileDiffCount > 0 &&
+          tokens + fileDiffTokens * fileDiffCount <=
+            options.heavyTokenLimits.requestTokens
+        ) {
+          tokens += fileDiffTokens * fileDiffCount
+          inputs.fileDiff = fileDiff
+        }
+      }
+
+      // get summary of the PR
+      const summary = await commenter.findCommentWithTag(
+        SUMMARIZE_TAG,
+        pullNumber
+      )
+      if (summary) {
+        // pack short summary into the inputs if it is not too long
+        const shortSummary = commenter.getShortSummary(summary.body)
+        const shortSummaryTokens = getTokenCount(shortSummary)
+        if (
+          tokens + shortSummaryTokens <=
+          options.heavyTokenLimits.requestTokens
+        ) {
+          tokens += shortSummaryTokens
+          inputs.shortSummary = shortSummary
+        }
+      }
+
+      const [reply] = await heavyBot.chat(prompts.renderComment(inputs), {})
+
+      await commenter.reviewCommentReply(pullNumber, topLevelComment, reply)
+    }
+  } else {
+    info(`Skipped: ${context.name} event is from the bot itself`)
+  }
+}
+
+/**
+ * PRIX entry point for Review Comments (Chat with Bot).
+ * Adapts the action logic to Probot context.
+ */
+export const run = async (
+  probotContext: any,
+  options: Options,
+  prompts: Prompts
+): Promise<void> => {
+  // Setup logger shim
+  info = (msg: string) => probotContext.log.info(msg)
+  warning = (msg: string) => probotContext.log.warn(msg)
+
+  // context and repo are now handled via Proxy + AsyncLocalStorage
+  setCommenterContext(probotContext)
+
+  // Setup octokit shim
+  setOctokit(probotContext.octokit)
+
+  // Initialize heavy bot (used for comments)
+  const heavyAIOptions = new AIOptions(
+    options.heavyModel,
+    options.heavyTokenLimits
+  )
+  const heavyBot = new Bot(options, heavyAIOptions)
+
+  probotContext.log.info(
+    `PRIX Chat starting for Comment in PR #${probotContext.payload.pull_request.number}`
+  )
+
+  try {
+    await handleReviewComment(heavyBot, options, prompts)
+    probotContext.log.info(
+      `PRIX Chat completed for PR #${probotContext.payload.pull_request.number}`
+    )
+  } catch (err: any) {
+    probotContext.log.error(`PRIX Chat failed: ${err.message}`)
+    throw err
+  }
+}

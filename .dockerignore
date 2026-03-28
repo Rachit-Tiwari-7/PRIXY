@@ -1,0 +1,9 @@
+node_modules
+.git
+lib
+tmp_*
+.env
+*.pem
+npm-debug.log
+dist
+target
