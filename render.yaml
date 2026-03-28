@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: prixy-ai-auditor
+    env: docker
+    plan: free # Change to starter/pro if needed for resource-intensive tasks
+    dockerContext: .
+    dockerFilePath: ./Dockerfile
+    envVars:
+      - key: PORT
+        value: 3000 # Render will override this anyway
+      - key: APP_ID
+        sync: false
+      - key: PRIVATE_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: LOG_LEVEL
+        value: info
+      - key: PARSER_DIR
+        value: /app/parsers
